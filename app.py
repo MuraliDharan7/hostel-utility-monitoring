@@ -2,32 +2,133 @@ import streamlit as st
 import pandas as pd
 import time
 import plotly.express as px
-from collections import Counter
+import plotly.graph_objects as go
+import numpy as np
+from sklearn.linear_model import LinearRegression
+
 from simulator import stream_data
 from anomaly import detect_anomaly
 from treatment import get_treatment
 
-# -------------------------
-# PAGE CONFIG
-# -------------------------
-st.set_page_config(page_title="Hostel Utility Monitoring", layout="wide")
-st.title("🏠 Hostel Utility Consumption Monitoring System")
+# --------------------------------------------------
+# PAGE CONFIG + GLOBAL STYLE
+# --------------------------------------------------
+st.set_page_config(
+    page_title="Hostel Utility Monitoring",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
 
-# -------------------------
-# CUSTOM STYLING
-# -------------------------
 st.markdown("""
-    <style>
-    .stMetricValue {
-        font-size: 28px !important;
-        font-weight: bold;
-    }
-    </style>
+<style>
+            .status-normal {
+    color: #22c55e;
+    font-weight: 700;
+}
+
+.status-critical {
+    color: #ef4444;
+    font-weight: 800;
+    animation: blink 1s infinite;
+}
+
+@keyframes blink {
+    0% { opacity: 1; }
+    50% { opacity: 0.4; }
+    100% { opacity: 1; }
+}
+
+/* ===== GLOBAL BACKGROUND ===== */
+.stApp {
+    background-color: #0b0f14;
+    color: #e5e7eb;
+}
+
+/* ===== HEADINGS ===== */
+h1, h2, h3, h4 {
+    color: #f9fafb;
+}
+
+/* ===== METRIC CARDS ===== */
+[data-testid="stMetric"] {
+    background-color: #111827;
+    padding: 18px;
+    border-radius: 14px;
+    box-shadow: 0px 6px 18px rgba(0,0,0,0.6);
+    color: #f9fafb;
+    border: 1px solid #1f2937;
+}
+
+/* Metric label */
+[data-testid="stMetricLabel"] {
+    color: #9ca3af;
+    font-weight: 600;
+}
+
+/* Metric value */
+[data-testid="stMetricValue"] {
+    color: #f9fafb;
+    font-size: 28px;
+    font-weight: 700;
+}
+
+/* ===== SIDEBAR ===== */
+section[data-testid="stSidebar"] {
+    background-color: #020617;
+    border-right: 1px solid #1f2937;
+}
+
+section[data-testid="stSidebar"] * {
+    color: #e5e7eb;
+}
+
+/* ===== TABS ===== */
+button[data-baseweb="tab"] {
+    background-color: #020617;
+    color: #9ca3af;
+    font-weight: 600;
+}
+
+button[data-baseweb="tab"][aria-selected="true"] {
+    color: #f9fafb;
+    border-bottom: 3px solid #3b82f6;
+}
+
+/* ===== ALERTS ===== */
+.stAlert {
+    border-radius: 12px;
+}
+
+/* ===== PLOTLY FIX ===== */
+.js-plotly-plot {
+    background-color: transparent !important;
+}
+
+/* ===== TABLES ===== */
+table {
+    background-color: #020617;
+    color: #e5e7eb;
+}
+</style>
 """, unsafe_allow_html=True)
 
-# -------------------------
+
+st.title("🏠 Hostel Utility Consumption Analytics")
+st.caption("Real-Time Monitoring • Anomaly Detection • Predictive Intelligence")
+
+# --------------------------------------------------
+# SIDEBAR CONTROLS
+# --------------------------------------------------
+with st.sidebar:
+    st.header("⚙️ System Controls")
+    refresh_rate = st.slider("Refresh Rate (seconds)", 1, 10, 3)
+    block = st.selectbox("Hostel Block", ["Block A", "Block B", "Block C"])
+    st.markdown("---")
+    st.write("📌 *Simulated smart-meter data*")
+
+# --------------------------------------------------
 # SESSION STATE
-# -------------------------
+# --------------------------------------------------
 if "data" not in st.session_state:
     st.session_state.data = []
 
@@ -36,137 +137,204 @@ if "events" not in st.session_state:
 
 placeholder = st.empty()
 
-# -------------------------
-# HELPER FUNCTIONS
-# -------------------------
-def classify_issue(water, power):
-    if water > 300:
-        return "Possible Water Leak"
-    if power > 8:
-        return "Possible Power Overload"
-    return "Normal"
+# --------------------------------------------------
+# CONSTANTS
+# --------------------------------------------------
+# Expected normal usage (per 5-minute interval)
+EXPECTED_WATER = 150       # liters (unchanged, realistic)
+EXPECTED_POWER = 5         # kWh (unchanged, realistic)
 
-def log_event(alert, usage_time):
-    # Prevent duplicate alerts for same type and timestamp
-    if not any(e["time"]==usage_time and e["event"]==alert["type"] for e in st.session_state.events):
+# Costs (very low for demo)
+WATER_COST = 0.005         # ₹ per liter (half a paisa per liter)
+POWER_COST = 0.08          # ₹ per kWh (8 paise per kWh)
+
+# Prediction / anomaly window
+PRED_WINDOW = 5            # number of intervals to compare
+
+# --------------------------------------------------
+# HELPER FUNCTIONS
+# --------------------------------------------------
+def log_event(alert, t):
+    """Avoid duplicate alert events"""
+    if not any(e["time"] == t and e["event"] == alert["type"] for e in st.session_state.events):
         st.session_state.events.append({
-            "time": usage_time,
+            "time": t,
             "event": alert["type"],
-            "status": "CRITICAL",
             "action": get_treatment(alert["type"])
         })
 
-# -------------------------
-# PARAMETERS
-# -------------------------
-expected_water = 150
-expected_power = 5
-water_cost_per_liter = 0.05
-power_cost_per_kwh = 10
-moving_avg_window = 3  # for predictive alerts
+def efficiency_score(water, power):
+    w = min(100, (EXPECTED_WATER / water) * 100)
+    p = min(100, (EXPECTED_POWER / power) * 100)
+    return round((w + p) / 2, 2)
 
-# -------------------------
-# REAL-TIME LOOP
-# -------------------------
+# --------------------------------------------------
+# EXPORT SECTION (STATIC UI)
+# --------------------------------------------------
+with st.sidebar:
+    st.markdown("### ⬇️ Export Data")
+    if "data" in st.session_state and st.session_state.data:
+        export_df = pd.DataFrame(st.session_state.data)
+        st.download_button(
+            label="Download Usage Data (CSV)",
+            data=export_df.to_csv(index=False).encode(),
+            file_name="hostel_utility_data.csv",
+            mime="text/csv",
+            key="download_sidebar"
+        )
+
+# --------------------------------------------------
+# MAIN LOOP (REAL-TIME)
+# --------------------------------------------------
 while True:
-    # 1️⃣ STREAM REAL-TIME DATA
     usage = stream_data()
     st.session_state.data.append(usage)
-
     df = pd.DataFrame(st.session_state.data)
 
-    # 2️⃣ SYSTEM STATUS
+    # ---------------- STATUS ----------------
     status = "NORMAL"
     if usage["water"] > 300 or usage["power"] > 8:
         status = "CRITICAL"
 
-    # 3️⃣ EFFICIENCY SCORE
-    water_eff = min(100, (expected_water / usage["water"]) * 100)
-    power_eff = min(100, (expected_power / usage["power"]) * 100)
-    efficiency = round((water_eff + power_eff)/2, 2)
+    efficiency = efficiency_score(usage["water"], usage["power"])
+    total_cost = df["water"].sum() * WATER_COST + df["power"].sum() * POWER_COST
 
-    # 4️⃣ COST CALCULATION
-    total_water_cost = sum(d["water"] for d in st.session_state.data) * water_cost_per_liter
-    total_power_cost = sum(d["power"] for d in st.session_state.data) * power_cost_per_kwh
-
-    # 5️⃣ PREDICTIVE ALERTS
-    predictive_alerts = []
-    if len(st.session_state.data) >= moving_avg_window:
-        avg_water = sum([d["water"] for d in st.session_state.data[-moving_avg_window:]]) / moving_avg_window
-        avg_power = sum([d["power"] for d in st.session_state.data[-moving_avg_window:]]) / moving_avg_window
-        if avg_water > 280:
-            predictive_alerts.append("Water usage trending high — possible upcoming leak")
-        if avg_power > 7.5:
-            predictive_alerts.append("Power usage trending high — possible upcoming spike")
-
-    # 6️⃣ ANOMALY DETECTION
+    # ---------------- ANOMALIES ----------------
     alerts = detect_anomaly(usage["water"], usage["power"])
     for alert in alerts:
         log_event(alert, usage["time"])
 
-    # -------------------------
-    # DISPLAY DASHBOARD
-    # -------------------------
+    # ---------------- PREDICTION ----------------
+    predictions = []
+    if len(df) >= PRED_WINDOW:
+        if df["water"].tail(PRED_WINDOW).mean() > 280:
+            predictions.append("Possible upcoming water leakage detected")
+        if df["power"].tail(PRED_WINDOW).mean() > 7.5:
+            predictions.append("Possible power overload expected")
+
+    # ---------------- FORECAST ----------------
+    forecast_df = None
+    if len(df) >= 10:
+        x = np.arange(len(df)).reshape(-1, 1)
+        fw = LinearRegression().fit(x, df["water"])
+        fp = LinearRegression().fit(x, df["power"])
+
+        fx = np.arange(len(df), len(df) + 5).reshape(-1, 1)
+        forecast_df = pd.DataFrame({
+            "Interval": [f"T+{i+1}" for i in range(5)],
+            "Water (L)": fw.predict(fx),
+            "Power (kWh)": fp.predict(fx)
+        })
+
+    # --------------------------------------------------
+    # UI RENDER
+    # --------------------------------------------------
     with placeholder.container():
-        # Top Metrics
-        col1, col2, col3, col4, col5 = st.columns([1,1,1,1,1])
-        col1.metric("💧 Water Usage (Liters)", usage["water"])
-        col2.metric("⚡ Power Usage (kWh)", usage["power"])
-        col4.metric("📊 Efficiency Score (%)", efficiency)
-        col5.metric("💰 Total Cost (₹)", round(total_water_cost+total_power_cost,2))
 
-        # System Status
+        # ===== METRICS =====
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("💧 Water (L)", usage["water"])
+        m2.metric("⚡ Power (kWh)", usage["power"])
+        m3.metric("📊 Efficiency (%)", efficiency)
+        m4.metric("💰 Total Cost (₹)", round(total_cost, 2))
+        m5.metric("🚦 Status", status)
         if status == "CRITICAL":
-            col3.markdown(f"<h3 style='color:red'>🚦 System Status: {status}</h3>", unsafe_allow_html=True)
+             m5.markdown("### 🚨 <span class='status-critical'>CRITICAL</span>", unsafe_allow_html=True)
         else:
-            col3.markdown(f"<h3 style='color:green'>🚦 System Status: {status}</h3>", unsafe_allow_html=True)
+            m5.markdown("### ✅ <span class='status-normal'>NORMAL</span>", unsafe_allow_html=True)
 
-        # Charts
-        col6, col7 = st.columns(2)
-        fig1 = px.line(df, x="time", y="water", title="Water Usage Over Time")
-        fig2 = px.line(df, x="time", y="power", title="Power Usage Over Time")
-        fig1.update_layout(plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
-        fig2.update_layout(plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
-        col6.plotly_chart(fig1, use_container_width=True)
-        col7.plotly_chart(fig2, use_container_width=True)
+        st.markdown("---")
 
-        # Alerts & Treatments
-        if alerts:
-            st.subheader("🚨 Alerts & Recommended Actions")
-            for alert in alerts:
-                st.error(alert["message"])
-                with st.expander(f"Treatment for {alert['type']}"):
-                    st.write(get_treatment(alert["type"]))
+        # ===== TABS =====
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "📈 Live Trends",
+            "🚨 Alerts & Treatment",
+            "📜 Event Timeline",
+            "🔮 Forecast & Insights"
+        ])
 
-        # Issue Classification
-        issue = classify_issue(usage["water"], usage["power"])
-        st.info(f"🔍 Issue Classification: {issue}")
+        # ---------------- TAB 1 ----------------
+        with tab1:
+            c1, c2 = st.columns(2)
+            fig_water = px.line(
+    df,
+    x="time",
+    y="water",
+    title="💧 Water Usage Trend",
+    template="plotly_dark"
+)
+            fig_water.add_hline(
+    y=300,
+    line_dash="dash",
+    line_color="red",
+    annotation_text="Leak Threshold",
+    annotation_position="top left"
+)
 
-        # Predictive Alerts
-        for pa in predictive_alerts:
-            st.warning(f"⚠️ {pa}")
 
-        # Event Timeline (Last 5 Events)
-        st.subheader("📜 Real-Time Event Timeline (Last 5 Events)")
-        for event in st.session_state.events[-5:]:
-            color = "red" if event["status"]=="CRITICAL" else "green"
-            st.markdown(f"<p style='color:{color}'>{event['time']} - {event['event']} - {event['action']}</p>", unsafe_allow_html=True)
+            fig_water.update_layout(
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)"
+            )
 
-        # Trend Analysis
-        st.subheader("Top 5 Water Usage Readings")
-        st.table(df.sort_values(by="water", ascending=False).head(5))
-        st.subheader("Top 5 Power Usage Readings")
-        st.table(df.sort_values(by="power", ascending=False).head(5))
+            fig_power = px.line(
+                df,
+    x="time",
+    y="power",
+    title="⚡ Power Usage Trend",
+    template="plotly_dark"
+            )
 
-        # Efficiency Recommendations
-        avg_water = df["water"].mean()
-        avg_power = df["power"].mean()
-        if avg_water > expected_water:
-            st.info(f"💡 Avg water usage ({round(avg_water,2)} L) exceeds expected. Consider reducing leaks.")
-        if avg_power > expected_power:
-            st.info(f"💡 Avg power usage ({round(avg_power,2)} kWh) exceeds expected. Consider turning off unused appliances.")
+            fig_power.add_hline(
+                 y=8,
+    line_dash="dash",
+    line_color="red",
+    annotation_text="Overload Threshold",
+    annotation_position="top left"
+            )
 
-    # -------------------------
-    # WAIT BEFORE NEXT READING
-    # -------------------------
-    time.sleep(3)
+            fig_power.update_layout(
+                paper_bgcolor="rgba(0,0,0,0)",
+    plot_bgcolor="rgba(0,0,0,0)"
+            )
+
+            c1.plotly_chart(fig_water, use_container_width=True)
+            c2.plotly_chart(fig_power, use_container_width=True)
+
+            st.subheader("🔥 Water Usage Heatmap")
+            heatmap = go.Figure(go.Heatmap(
+                z=df["water"],
+                y=df["time"],
+                colorscale="Reds"
+            ))
+            st.plotly_chart(heatmap, use_container_width=True)
+
+        # ---------------- TAB 2 ----------------
+        with tab2:
+            if alerts:
+                for alert in alerts:
+                    st.error(alert["message"])
+                    st.info(get_treatment(alert["type"]))
+            else:
+                st.success("No anomalies detected")
+
+            for p in predictions:
+                st.warning(p)
+
+        # ---------------- TAB 3 ----------------
+        with tab3:
+            st.subheader("Last 5 Events")
+            if st.session_state.events:
+                for e in st.session_state.events[-5:]:
+                    st.markdown(f"🔴 {e['time']} – **{e['event']}** → {e['action']}")
+            else:
+                st.info("No events logged yet")
+
+        # ---------------- TAB 4 ----------------
+        with tab4:
+            if forecast_df is not None:
+                st.table(forecast_df)
+            else:
+                st.info("Collecting more data for forecasting...")
+
+    time.sleep(refresh_rate)
